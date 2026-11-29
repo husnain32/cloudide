@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CloudIDE — code in the cloud</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23ff9900'/%3E%3Ctext x='16' y='22' font-size='15' font-family='monospace' text-anchor='middle' fill='%23111'%3E%7B%7D%3C/text%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/static/styles.css?v=__BUILD__" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="logo">{}</span> CloudIDE</div>
+    <span class="chip" id="groupChip" title="Group name">—</span>
+    <span class="chip muted" id="regionChip" title="AWS region">—</span>
+    <div class="spacer"></div>
+    <button class="ghost" id="servicesBtn" title="Which AWS service does what">☁ Cloud services</button>
+    <div id="userBox" class="userbox hidden">
+      <span id="userEmail"></span>
+      <button class="ghost" id="logoutBtn">Sign out</button>
+    </div>
+  </header>
+
+  <!-- ===================== AUTH (Amazon Cognito) ===================== -->
+  <main id="authView" class="auth hidden">
+    <section class="auth-card">
+      <h1>Code anywhere.<br /><span>Run it on AWS.</span></h1>
+      <p class="sub">Sign in with your CloudIDE account. Accounts are stored in Amazon Cognito.</p>
+      <div class="tabs">
+        <button class="tab active" data-tab="signin">Sign in</button>
+        <button class="tab" data-tab="signup">Create account</button>
+      </div>
+      <form id="authForm" autocomplete="on">
+        <label class="signup-only hidden">Full name<input id="authName" type="text" maxlength="60" /></label>
+        <label>Email<input id="authEmail" type="email" required autocomplete="username" /></label>
+        <label>Password<input id="authPassword" type="password" required minlength="8" autocomplete="current-password" />
+          <small class="signup-only hidden">At least 8 characters, with a lowercase letter and a number.</small></label>
+        <button type="submit" class="primary" id="authSubmit">Sign in</button>
+        <p id="authError" class="error"></p>
+      </form>
+    </section>
+  </main>
+
+  <!-- ===================== IDE ===================== -->
+  <main id="appView" class="ide hidden">
+    <aside class="sidebar">
+      <div class="side-head">
+        <h2>Projects</h2>
+        <button class="small primary" id="newProjectBtn">+ New</button>
+      </div>
+      <ul id="projectList" class="list"></ul>
+
+      <div id="projectPanel" class="hidden">
+        <div class="side-head">
+          <h2 id="projectTitle">Project</h2>
+          <button class="small ghost" id="editProjectBtn" title="Update project (DynamoDB UpdateItem)">Edit</button>
+        </div>
+        <p id="projectMeta" class="meta"></p>
+        <div class="side-head">
+          <h3>Files <span class="muted">· Amazon S3</span></h3>
+          <div class="row">
+            <button class="small ghost" id="newFileBtn">+ File</button>
+            <label class="small ghost upload" title="Upload any file to S3">⬆ Upload<input type="file" id="uploadInput" hidden /></label>
+          </div>
+        </div>
+        <ul id="fileList" class="list files"></ul>
+        <button class="small danger wide" id="deleteProjectBtn">Delete project</button>
+      </div>
+    </aside>
+
+    <section class="workspace">
+      <div class="toolbar">
+        <span id="currentFile" class="filename">No file open</span>
+        <span id="dirtyDot" class="dirty hidden" title="Unsaved changes">●</span>
+        <div class="spacer"></div>
+        <button class="ghost" id="stdinBtn" title="Program input (stdin)">stdin</button>
+        <button id="saveBtn" disabled title="Ctrl+S — upload to S3">Save</button>
+        <button class="run" id="runBtn" disabled title="Ctrl+Enter — API Gateway → Lambda">▶ Run</button>
+      </div>
+      <div id="editorHost" class="editor">
+        <div class="empty" id="emptyState">
+          <div class="empty-inner">
+            <div class="big">{ }</div>
+            <p>Create or open a project to start coding.</p>
+            <p class="muted">Python and JavaScript run in AWS Lambda.</p>
+          </div>
+        </div>
+      </div>
+      <textarea id="stdinBox" class="stdin hidden" placeholder="Input given to your program (stdin)…"></textarea>
+      <div class="bottom">
+        <div class="tabs small-tabs">
+          <button class="tab active" data-panel="output">Output</button>
+          <button class="tab" data-panel="activity">Cloud activity <span id="activityCount" class="count">0</span></button>
+        </div>
+        <pre id="outputPanel" class="panel">Run a .py or .js file to see its output here.</pre>
+        <div id="activityPanel" class="panel hidden"><table><tbody id="activityRows"></tbody></table></div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="statusbar">
+    <span id="statusMsg">Loading…</span>
+    <div class="spacer"></div>
+    <span id="servedBy" class="muted"></span>
+  </footer>
+
+  <!-- generic modal -->
+  <div id="modal" class="modal hidden" role="dialog" aria-modal="true">
+    <form class="modal-card" id="modalForm">
+      <h3 id="modalTitle"></h3>
+      <div id="modalBody"></div>
+      <div class="modal-actions">
+        <button type="button" class="ghost" id="modalCancel">Cancel</button>
+        <button type="submit" class="primary" id="modalOk">OK</button>
+      </div>
+    </form>
+  </div>
+
+  <script src="/static/app.js?v=__BUILD__"></script>
+</body>
+</html>

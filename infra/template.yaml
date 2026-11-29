@@ -1,0 +1,1122 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  CloudIDE - CSC-490 Assignment 3 (CCP). Online code editor with login, projects (CRUD),
+  cloud file storage and serverless code execution. 12 AWS services, free-tier sized.
+
+# ---------------------------------------------------------------------------
+# Services created by this template (counted in the report):
+#  R1 IAM            3 service roles + 3 team roles (Admin/Developer/Auditor), least privilege
+#  R2 EC2            backend VM (Node.js/Express) - public via CloudFront
+#  R3 DynamoDB       projects table (application CRUD)
+#  R4 S3             project files (upload / download / delete), versioned
+#  R5 VPC            own VPC, public subnet, IGW, route table, security group
+#  R6 CloudWatch     agent logs, custom metrics, metric filter, 6 alarms, dashboard
+#  R7 AWS Budgets    monthly cost budget with email + SNS alerts
+#  R8 Lambda         code runners (HTTP via API GW) + Cognito pre-sign-up trigger (event)
+#  O1 API Gateway    HTTP API with Cognito JWT authorizer + throttling
+#  O2 SNS            alert topic (alarms, budget, app events)
+#  O3 CloudFront     CDN + HTTPS public URL in front of EC2
+#  O4 Cognito        user sign-up / sign-in (from Assignment 1)
+# ---------------------------------------------------------------------------
+
+Parameters:
+  GroupName:
+    Type: String
+    Default: CloudIDE-Group
+    Description: Your group name - shown in the app header and in resource tags (visible in screenshots).
+    AllowedPattern: "^[A-Za-z0-9 _.:/=+@-]{1,80}$"
+    ConstraintDescription: "Letters, digits, spaces and _ . : / = + @ - only (AWS tag rules, no commas)."
+  NotificationEmail:
+    Type: String
+    Description: Email that receives alarm, budget and app notifications (confirm the SNS email!).
+    AllowedPattern: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues: [t2.micro, t3.micro]
+    Description: Free-tier eligible instance type (deploy.sh picks the right one for your account).
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+  CloudFrontPrefixListId:
+    Type: String
+    Default: ""
+    Description: Managed prefix list com.amazonaws.global.cloudfront.origin-facing (deploy.sh looks it up). Empty = allow 0.0.0.0/0 on port 80.
+  ArtifactBucket:
+    Type: String
+    Description: S3 bucket holding the application bundle (created by deploy.sh).
+  AppArtifactKey:
+    Type: String
+    Default: app/app.zip
+  CreateTeamRoles:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Create the Admin / Developer / Auditor team roles (set false only if your account blocks it).
+  BudgetAmount:
+    Type: Number
+    Default: 1
+    Description: Monthly budget in USD. Alerts at 50% and 100% actual, and 100% forecasted.
+
+Conditions:
+  HasPrefixList: !Not [!Equals [!Ref CloudFrontPrefixListId, ""]]
+  MakeTeamRoles: !Equals [!Ref CreateTeamRoles, "true"]
+
+Resources:
+  # =========================================================================
+  # R5 - VIRTUAL NETWORK AND FIREWALL (VPC)
+  # =========================================================================
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.20.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - { Key: Name, Value: !Sub "${AWS::StackName}-vpc" }
+        - { Key: Project, Value: CloudIDE }
+        - { Key: Group, Value: !Ref GroupName }
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - { Key: Name, Value: !Sub "${AWS::StackName}-igw" }
+        - { Key: Project, Value: CloudIDE }
+
+  VpcGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags:
+        - { Key: Name, Value: !Sub "${AWS::StackName}-public-subnet" }
+        - { Key: Project, Value: CloudIDE }
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - { Key: Name, Value: !Sub "${AWS::StackName}-public-rt" }
+        - { Key: Project, Value: CloudIDE }
+
+  DefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: VpcGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnetRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet
+      RouteTableId: !Ref PublicRouteTable
+
+  # Only HTTP 80 inbound, and only from CloudFront edge servers. No SSH (port 22 closed):
+  # admin shell access uses SSM Session Manager instead.
+  AppSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "${AWS::StackName}-app-sg"
+      GroupDescription: CloudIDE backend - HTTP from CloudFront only, HTTPS egress only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourcePrefixListId: !If [HasPrefixList, !Ref CloudFrontPrefixListId, !Ref AWS::NoValue]
+          CidrIp: !If [HasPrefixList, !Ref AWS::NoValue, 0.0.0.0/0]
+          Description: HTTP from CloudFront origin-facing servers
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS to AWS APIs, package repos and nodejs.org
+      Tags:
+        - { Key: Name, Value: !Sub "${AWS::StackName}-app-sg" }
+        - { Key: Project, Value: CloudIDE }
+
+  # =========================================================================
+  # R1 - IDENTITY AND ACCESS MANAGEMENT (IAM)
+  # =========================================================================
+  # --- Roles used by services (no access keys anywhere) ---------------------
+  Ec2AppRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-ec2-app-role"
+      Description: CloudIDE backend on EC2 - only the table, bucket, topic and metrics it needs
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+        - arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy
+      Policies:
+        - PolicyName: cloudide-app-least-privilege
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ProjectsTableCrud
+                Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:GetItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                Resource: !GetAtt ProjectsTable.Arn
+              - Sid: ProjectFilesObjects
+                Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+                Resource: !Sub "${FilesBucket.Arn}/projects/*"
+              - Sid: ProjectFilesList
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt FilesBucket.Arn
+              - Sid: ReadAppBundle
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub "arn:aws:s3:::${ArtifactBucket}/app/*"
+              - Sid: PublishAppEvents
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref AlertsTopic
+              - Sid: CustomMetrics
+                Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: "*"
+                Condition:
+                  StringEquals: { "cloudwatch:namespace": "CloudIDE" }
+      Tags:
+        - { Key: Project, Value: CloudIDE }
+
+  Ec2InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref Ec2AppRole]
+
+  # The runners execute untrusted user code, so their role can ONLY write their own logs.
+  RunnerLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-runner-lambda-role"
+      Description: Code runner Lambdas - logs only (runs untrusted code)
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: write-own-logs-only
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource:
+                  - !GetAtt RunPythonLogGroup.Arn
+                  - !GetAtt RunNodeLogGroup.Arn
+      Tags:
+        - { Key: Project, Value: CloudIDE }
+
+  PreSignUpLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-presignup-lambda-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: write-own-logs-only
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt PreSignUpLogGroup.Arn
+      Tags:
+        - { Key: Project, Value: CloudIDE }
+
+  # --- Team roles (least privilege for people) -------------------------------
+  # The new AWS experience does not allow IAM users with console passwords, so
+  # team members sign in with their own login (invited to the project) and then
+  # SWITCH ROLE into one of these roles. Each role has only the access it needs.
+  AdminRole:
+    Type: AWS::IAM::Role
+    Condition: MakeTeamRoles
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-AdminRole"
+      Description: CloudIDE administrators - full access (deployments, clean-up)
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { AWS: !Sub "arn:aws:iam::${AWS::AccountId}:root" }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AdministratorAccess
+      Tags:
+        - { Key: Project, Value: CloudIDE }
+        - { Key: TeamRole, Value: Admin }
+
+  DeveloperRole:
+    Type: AWS::IAM::Role
+    Condition: MakeTeamRoles
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-DeveloperRole"
+      Description: CloudIDE developers - app data, files and Lambda code only, read-only elsewhere
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { AWS: !Sub "arn:aws:iam::${AWS::AccountId}:root" }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: cloudide-developer
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ProjectsTable
+                Effect: Allow
+                Action:
+                  - dynamodb:DescribeTable
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                Resource: !GetAtt ProjectsTable.Arn
+              - Sid: FilesBucket
+                Effect: Allow
+                Action: [s3:ListBucket, s3:ListBucketVersions, s3:GetBucketVersioning, s3:GetObject, s3:GetObjectVersion, s3:PutObject, s3:DeleteObject]
+                Resource:
+                  - !GetAtt FilesBucket.Arn
+                  - !Sub "${FilesBucket.Arn}/*"
+              - Sid: Runners
+                Effect: Allow
+                Action:
+                  - lambda:GetFunction
+                  - lambda:GetFunctionConfiguration
+                  - lambda:UpdateFunctionCode
+                  - lambda:UpdateFunctionConfiguration
+                  - lambda:InvokeFunction
+                Resource:
+                  - !GetAtt RunPythonFunction.Arn
+                  - !GetAtt RunNodeFunction.Arn
+              - Sid: ReadOnlyConsoleViews
+                Effect: Allow
+                Action:
+                  - dynamodb:ListTables
+                  - s3:ListAllMyBuckets
+                  - s3:GetBucketLocation
+                  - lambda:ListFunctions
+                  - logs:Describe*
+                  - logs:Get*
+                  - logs:FilterLogEvents
+                  - logs:StartQuery
+                  - logs:GetQueryResults
+                  - cloudwatch:Describe*
+                  - cloudwatch:Get*
+                  - cloudwatch:List*
+                  - cloudformation:Describe*
+                  - cloudformation:List*
+                  - ec2:Describe*
+                  - apigateway:GET
+                  - cognito-idp:ListUserPools
+                  - sns:ListTopics
+                Resource: "*"
+              - Sid: UserPoolRead
+                Effect: Allow
+                Action: [cognito-idp:DescribeUserPool, cognito-idp:ListUsers, cognito-idp:AdminGetUser]
+                Resource: !GetAtt UserPool.Arn
+      Tags:
+        - { Key: Project, Value: CloudIDE }
+        - { Key: TeamRole, Value: Developer }
+
+  AuditorRole:
+    Type: AWS::IAM::Role
+    Condition: MakeTeamRoles
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-AuditorRole"
+      Description: CloudIDE auditors - view-only, CloudWatch and billing read
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { AWS: !Sub "arn:aws:iam::${AWS::AccountId}:root" }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/job-function/ViewOnlyAccess
+        - arn:aws:iam::aws:policy/CloudWatchReadOnlyAccess
+        - arn:aws:iam::aws:policy/AWSBillingReadOnlyAccess
+      Tags:
+        - { Key: Project, Value: CloudIDE }
+        - { Key: TeamRole, Value: Auditor }
+
+  # =========================================================================
+  # R3 - CLOUD DATABASE (DynamoDB) - provisioned 5/5 stays inside always-free 25 RCU/WCU
+  # =========================================================================
+  ProjectsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      TableName: !Sub "${AWS::StackName}-projects"
+      BillingMode: PROVISIONED
+      ProvisionedThroughput: { ReadCapacityUnits: 5, WriteCapacityUnits: 5 }
+      AttributeDefinitions:
+        - { AttributeName: ownerId, AttributeType: S }
+        - { AttributeName: projectId, AttributeType: S }
+      KeySchema:
+        - { AttributeName: ownerId, KeyType: HASH }
+        - { AttributeName: projectId, KeyType: RANGE }
+      SSESpecification: { SSEEnabled: true }
+      Tags:
+        - { Key: Project, Value: CloudIDE }
+        - { Key: Group, Value: !Ref GroupName }
+
+  # =========================================================================
+  # R4 - OBJECT STORAGE (S3) - private, encrypted, versioned, TLS-only
+  # =========================================================================
+  FilesBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      BucketName: !Sub "${AWS::StackName}-files-${AWS::AccountId}-${AWS::Region}"
+      VersioningConfiguration: { Status: Enabled }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-old-versions
+            Status: Enabled
+            NoncurrentVersionExpiration: { NoncurrentDays: 7 }
+            AbortIncompleteMultipartUpload: { DaysAfterInitiation: 1 }
+      Tags:
+        - { Key: Project, Value: CloudIDE }
+        - { Key: Group, Value: !Ref GroupName }
+
+  FilesBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FilesBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - !GetAtt FilesBucket.Arn
+              - !Sub "${FilesBucket.Arn}/*"
+            Condition:
+              Bool: { "aws:SecureTransport": "false" }
+
+  # =========================================================================
+  # R8 - SERVERLESS FUNCTIONS (Lambda)
+  # =========================================================================
+  RunPythonLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-run-python"
+      RetentionInDays: 7
+
+  RunNodeLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-run-node"
+      RetentionInDays: 7
+
+  PreSignUpLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-presignup"
+      RetentionInDays: 7
+
+  RunPythonFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-run-python"
+      Description: Runs a user's Python program (HTTP trigger via API Gateway)
+      Runtime: python3.12
+      Handler: handler.handler
+      Code: ../lambda/run-python
+      Role: !GetAtt RunnerLambdaRole.Arn
+      MemorySize: 256
+      Timeout: 10
+      Environment:
+        Variables: { MAX_RUN_SECONDS: "5", MAX_OUTPUT_BYTES: "65536" }
+      LoggingConfig:
+        LogGroup: !Ref RunPythonLogGroup
+        LogFormat: Text
+      Tags:
+        - { Key: Project, Value: CloudIDE }
+
+  RunNodeFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-run-node"
+      Description: Runs a user's JavaScript program (HTTP trigger via API Gateway)
+      Runtime: nodejs22.x
+      Handler: index.handler
+      Code: ../lambda/run-node
+      Role: !GetAtt RunnerLambdaRole.Arn
+      MemorySize: 256
+      Timeout: 10
+      Environment:
+        Variables: { MAX_RUN_SECONDS: "5", MAX_OUTPUT_BYTES: "65536" }
+      LoggingConfig:
+        LogGroup: !Ref RunNodeLogGroup
+        LogFormat: Text
+      Tags:
+        - { Key: Project, Value: CloudIDE }
+
+  PreSignUpFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-presignup"
+      Description: Cognito Pre sign-up trigger (event) - validates and auto-confirms new users
+      Runtime: nodejs22.x
+      Handler: index.handler
+      Code: ../lambda/presignup
+      Role: !GetAtt PreSignUpLambdaRole.Arn
+      MemorySize: 128
+      Timeout: 5
+      LoggingConfig:
+        LogGroup: !Ref PreSignUpLogGroup
+        LogFormat: Text
+      Tags:
+        - { Key: Project, Value: CloudIDE }
+
+  # =========================================================================
+  # O4 - USER AUTHENTICATION (Amazon Cognito)
+  # =========================================================================
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub "${AWS::StackName}-users"
+      UserPoolTier: LITE
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      MfaConfiguration: "OFF"
+      DeletionProtection: INACTIVE
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireUppercase: false
+          RequireSymbols: false
+      AccountRecoverySetting:
+        RecoveryMechanisms: [{ Name: verified_email, Priority: 1 }]
+      Schema:
+        - { Name: name, AttributeDataType: String, Mutable: true, Required: false }
+      LambdaConfig:
+        PreSignUp: !GetAtt PreSignUpFunction.Arn
+      UserPoolTags:
+        Project: CloudIDE
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: cloudide-web
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false
+      ExplicitAuthFlows: [ALLOW_USER_PASSWORD_AUTH, ALLOW_REFRESH_TOKEN_AUTH]
+      PreventUserExistenceErrors: ENABLED
+      IdTokenValidity: 60
+      AccessTokenValidity: 60
+      RefreshTokenValidity: 7
+      TokenValidityUnits: { IdToken: minutes, AccessToken: minutes, RefreshToken: days }
+
+  PreSignUpInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref PreSignUpFunction
+      Action: lambda:InvokeFunction
+      Principal: cognito-idp.amazonaws.com
+      SourceArn: !GetAtt UserPool.Arn
+
+  # =========================================================================
+  # O1 - API GATEWAY (HTTP API) -> Lambda runners, protected by Cognito JWT
+  # =========================================================================
+  HttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub "${AWS::StackName}-run-api"
+      ProtocolType: HTTP
+      Description: CloudIDE code-execution API
+      CorsConfiguration:
+        AllowOrigins: ["*"]
+        AllowMethods: [POST, OPTIONS]
+        AllowHeaders: [authorization, content-type]
+        MaxAge: 3600
+      Tags:
+        Project: CloudIDE
+
+  HttpApiJwtAuthorizer:
+    Type: AWS::ApiGatewayV2::Authorizer
+    Properties:
+      ApiId: !Ref HttpApi
+      Name: cognito-jwt
+      AuthorizerType: JWT
+      IdentitySource: ["$request.header.Authorization"]
+      JwtConfiguration:
+        Audience: [!Ref UserPoolClient]
+        Issuer: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}"
+
+  RunPythonIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt RunPythonFunction.Arn
+      PayloadFormatVersion: "2.0"
+      TimeoutInMillis: 15000
+
+  RunNodeIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt RunNodeFunction.Arn
+      PayloadFormatVersion: "2.0"
+      TimeoutInMillis: 15000
+
+  RunPythonRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /run/python
+      AuthorizationType: JWT
+      AuthorizerId: !Ref HttpApiJwtAuthorizer
+      Target: !Sub "integrations/${RunPythonIntegration}"
+
+  RunNodeRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /run/javascript
+      AuthorizationType: JWT
+      AuthorizerId: !Ref HttpApiJwtAuthorizer
+      Target: !Sub "integrations/${RunNodeIntegration}"
+
+  ApiAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub "/cloudide/${AWS::StackName}/apigw-access"
+      RetentionInDays: 7
+
+  HttpApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref HttpApi
+      StageName: $default
+      AutoDeploy: true
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 10
+        ThrottlingRateLimit: 5
+      AccessLogSettings:
+        DestinationArn: !GetAtt ApiAccessLogGroup.Arn
+        Format: >-
+          {"requestId":"$context.requestId","ip":"$context.identity.sourceIp","routeKey":"$context.routeKey",
+          "status":"$context.status","latencyMs":"$context.responseLatency","user":"$context.authorizer.claims.email",
+          "integrationError":"$context.integrationErrorMessage"}
+
+  RunPythonApiPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref RunPythonFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*/*/run/python"
+
+  RunNodeApiPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref RunNodeFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*/*/run/javascript"
+
+  # =========================================================================
+  # O2 - NOTIFICATIONS (SNS)
+  # =========================================================================
+  AlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${AWS::StackName}-alerts"
+      DisplayName: CloudIDE Alerts
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref NotificationEmail
+      Tags:
+        - { Key: Project, Value: CloudIDE }
+
+  AlertsTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlertsTopic]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowBudgetsAndCloudWatch
+            Effect: Allow
+            Principal:
+              Service: [budgets.amazonaws.com, cloudwatch.amazonaws.com]
+            Action: sns:Publish
+            Resource: !Ref AlertsTopic
+            Condition:
+              StringEquals: { "aws:SourceAccount": !Ref AWS::AccountId }
+
+  # =========================================================================
+  # R7 - COST MANAGEMENT (AWS Budgets)
+  # =========================================================================
+  MonthlyBudget:
+    Type: AWS::Budgets::Budget
+    DependsOn: AlertsTopicPolicy
+    Properties:
+      Budget:
+        BudgetName: !Sub "${AWS::StackName}-monthly-budget"
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit: { Amount: !Ref BudgetAmount, Unit: USD }
+      NotificationsWithSubscribers:
+        - Notification: { NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 50, ThresholdType: PERCENTAGE }
+          Subscribers:
+            - { SubscriptionType: EMAIL, Address: !Ref NotificationEmail }
+            - { SubscriptionType: SNS, Address: !Ref AlertsTopic }
+        - Notification: { NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 100, ThresholdType: PERCENTAGE }
+          Subscribers:
+            - { SubscriptionType: EMAIL, Address: !Ref NotificationEmail }
+            - { SubscriptionType: SNS, Address: !Ref AlertsTopic }
+        - Notification: { NotificationType: FORECASTED, ComparisonOperator: GREATER_THAN, Threshold: 100, ThresholdType: PERCENTAGE }
+          Subscribers:
+            - { SubscriptionType: EMAIL, Address: !Ref NotificationEmail }
+
+  # =========================================================================
+  # R2 - COMPUTE (EC2) - Node.js backend, IMDSv2, encrypted gp3 root volume
+  # =========================================================================
+  AppInstance:
+    Type: AWS::EC2::Instance
+    DependsOn: DefaultRoute
+    Properties:
+      ImageId: !Ref AmiId
+      InstanceType: !Ref InstanceType
+      SubnetId: !Ref PublicSubnet
+      SecurityGroupIds: [!Ref AppSecurityGroup]
+      IamInstanceProfile: !Ref Ec2InstanceProfile
+      MetadataOptions: { HttpTokens: required, HttpEndpoint: enabled }
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs: { VolumeSize: 8, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true }
+      Tags:
+        - { Key: Name, Value: !Sub "${AWS::StackName}-backend" }
+        - { Key: Project, Value: CloudIDE }
+        - { Key: Group, Value: !Ref GroupName }
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euxo pipefail
+          exec > >(tee -a /var/log/cloudide-bootstrap.log) 2>&1
+          export HOME=/root
+          dnf install -y amazon-cloudwatch-agent unzip tar xz
+
+          # ---- Node.js 22 LTS ----
+          NODE_VER=v22.12.0
+          if curl -fsSL "https://nodejs.org/dist/$NODE_VER/node-$NODE_VER-linux-x64.tar.xz" -o /tmp/node.tar.xz; then
+            tar -xJf /tmp/node.tar.xz -C /opt
+            ln -sfn "/opt/node-$NODE_VER-linux-x64" /opt/node
+          else
+            dnf install -y nodejs npm
+            mkdir -p /opt/node/bin
+            ln -sf /usr/bin/node /opt/node/bin/node
+            ln -sf /usr/bin/npm /opt/node/bin/npm
+          fi
+
+          # ---- app user, folders, config ----
+          id cloudide || useradd --system --home-dir /opt/cloudide --shell /sbin/nologin cloudide
+          mkdir -p /opt/cloudide /var/log/cloudide /etc/cloudide
+          touch /var/log/cloudide/app.log
+
+          cat > /etc/cloudide/app.env <<'EOF'
+          AWS_REGION=${AWS::Region}
+          TABLE_NAME=${ProjectsTable}
+          BUCKET_NAME=${FilesBucket}
+          TOPIC_ARN=${AlertsTopic}
+          USER_POOL_ID=${UserPool}
+          USER_POOL_CLIENT_ID=${UserPoolClient}
+          RUN_API_URL=${HttpApi.ApiEndpoint}
+          GROUP_NAME=${GroupName}
+          METRICS_NAMESPACE=CloudIDE
+          PORT=80
+          NODE_ENV=production
+          EOF
+
+          cat > /etc/cloudide/deploy.env <<'EOF'
+          ARTIFACT_BUCKET=${ArtifactBucket}
+          ARTIFACT_KEY=${AppArtifactKey}
+          REGION=${AWS::Region}
+          EOF
+
+          # ---- systemd service (binds port 80 without running as root) ----
+          cat > /etc/systemd/system/cloudide.service <<'EOF'
+          [Unit]
+          Description=CloudIDE backend (Node.js)
+          After=network-online.target
+          Wants=network-online.target
+
+          [Service]
+          User=cloudide
+          EnvironmentFile=/etc/cloudide/app.env
+          WorkingDirectory=/opt/cloudide/app
+          ExecStart=/opt/node/bin/node server.js
+          Restart=always
+          RestartSec=3
+          AmbientCapabilities=CAP_NET_BIND_SERVICE
+          NoNewPrivileges=true
+          StandardOutput=append:/var/log/cloudide/app.log
+          StandardError=append:/var/log/cloudide/app.log
+
+          [Install]
+          WantedBy=multi-user.target
+          EOF
+
+          # ---- deploy script (also run later by update-app.sh through SSM) ----
+          cat > /usr/local/bin/cloudide-deploy <<'EOF'
+          #!/bin/bash
+          set -euo pipefail
+          export HOME=/root
+          export PATH=/opt/node/bin:$PATH
+          source /etc/cloudide/deploy.env
+          WORK=$(mktemp -d)
+          aws s3 cp "s3://$ARTIFACT_BUCKET/$ARTIFACT_KEY" "$WORK/app.zip" --region "$REGION"
+          mkdir -p "$WORK/app"
+          unzip -q "$WORK/app.zip" -d "$WORK/app"
+          cd "$WORK/app"
+          npm ci --omit=dev --no-audit --no-fund
+          rm -rf /opt/cloudide/app.old
+          if [ -d /opt/cloudide/app ]; then mv /opt/cloudide/app /opt/cloudide/app.old; fi
+          mv "$WORK/app" /opt/cloudide/app
+          chown -R cloudide:cloudide /opt/cloudide
+          systemctl daemon-reload
+          systemctl enable cloudide
+          systemctl restart cloudide
+          for i in $(seq 1 30); do
+            if curl -fs http://127.0.0.1/api/health; then echo; echo "DEPLOY OK"; exit 0; fi
+            sleep 2
+          done
+          echo "Health check failed"; tail -n 50 /var/log/cloudide/app.log; exit 1
+          EOF
+          chmod +x /usr/local/bin/cloudide-deploy
+
+          # ---- CloudWatch agent: app logs + memory/disk metrics ----
+          cat > /opt/aws/amazon-cloudwatch-agent/etc/cloudide.json <<'EOF'
+          {
+            "agent": { "metrics_collection_interval": 60, "run_as_user": "root" },
+            "metrics": {
+              "namespace": "CloudIDE/EC2",
+              "append_dimensions": { "InstanceId": "${!aws:InstanceId}" },
+              "metrics_collected": {
+                "mem":  { "measurement": ["mem_used_percent"] },
+                "disk": { "measurement": ["used_percent"], "resources": ["/"], "drop_device": true }
+              }
+            },
+            "logs": {
+              "logs_collected": {
+                "files": {
+                  "collect_list": [
+                    { "file_path": "/var/log/cloudide/app.log", "log_group_name": "${AppLogGroup}", "log_stream_name": "{instance_id}-app" },
+                    { "file_path": "/var/log/cloudide-bootstrap.log", "log_group_name": "${AppLogGroup}", "log_stream_name": "{instance_id}-bootstrap" }
+                  ]
+                }
+              }
+            }
+          }
+          EOF
+          /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -s \
+            -c file:/opt/aws/amazon-cloudwatch-agent/etc/cloudide.json
+
+          # ---- first deployment ----
+          /usr/local/bin/cloudide-deploy
+
+  # =========================================================================
+  # O3 - CDN / HTTPS PUBLIC URL (CloudFront) in front of EC2
+  # =========================================================================
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub "CloudIDE - ${GroupName}"
+        PriceClass: PriceClass_200
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        Origins:
+          - Id: ec2-backend
+            DomainName: !GetAtt AppInstance.PublicDnsName
+            CustomOriginConfig:
+              OriginProtocolPolicy: http-only
+              HTTPPort: 80
+              OriginReadTimeout: 30
+        DefaultCacheBehavior:
+          TargetOriginId: ec2-backend
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad          # Managed-CachingDisabled (API + HTML)
+          OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac  # Managed-AllViewerExceptHostHeader
+        CacheBehaviors:
+          - PathPattern: /static/*
+            TargetOriginId: ec2-backend
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD]
+            CachedMethods: [GET, HEAD]
+            Compress: true
+            CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6        # Managed-CachingOptimized (JS/CSS)
+      Tags:
+        - { Key: Project, Value: CloudIDE }
+        - { Key: Group, Value: !Ref GroupName }
+
+  # =========================================================================
+  # R6 - MONITORING AND LOGGING (CloudWatch)
+  # =========================================================================
+  AppLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub "/cloudide/${AWS::StackName}/ec2-app"
+      RetentionInDays: 7
+
+  AppErrorMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref AppLogGroup
+      FilterName: app-errors
+      FilterPattern: '{ $.level = "ERROR" }'
+      MetricTransformations:
+        - MetricNamespace: CloudIDE
+          MetricName: AppErrors
+          MetricValue: "1"
+          DefaultValue: 0
+
+  AppErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-app-errors"
+      AlarmDescription: Backend logged 5 or more ERROR lines in 5 minutes
+      Namespace: CloudIDE
+      MetricName: AppErrors
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+
+  HighCpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-ec2-high-cpu"
+      AlarmDescription: Backend EC2 CPU above 70% for 10 minutes
+      Namespace: AWS/EC2
+      MetricName: CPUUtilization
+      Dimensions: [{ Name: InstanceId, Value: !Ref AppInstance }]
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 70
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: missing
+      AlarmActions: [!Ref AlertsTopic]
+      OKActions: [!Ref AlertsTopic]
+
+  StatusCheckAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-ec2-status-check"
+      AlarmDescription: EC2 instance or system status check failed
+      Namespace: AWS/EC2
+      MetricName: StatusCheckFailed
+      Dimensions: [{ Name: InstanceId, Value: !Ref AppInstance }]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: missing
+      AlarmActions: [!Ref AlertsTopic]
+
+  RunPythonErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-run-python-errors"
+      AlarmDescription: Python runner Lambda failed (function error, not a user-code error)
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{ Name: FunctionName, Value: !Ref RunPythonFunction }]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+
+  RunNodeErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-run-node-errors"
+      AlarmDescription: JavaScript runner Lambda failed (function error, not a user-code error)
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{ Name: FunctionName, Value: !Ref RunNodeFunction }]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+
+  Api5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-api-5xx"
+      AlarmDescription: Run API returned 3 or more 5xx responses in 5 minutes
+      Namespace: AWS/ApiGateway
+      MetricName: 5xx
+      Dimensions:
+        - { Name: ApiId, Value: !Ref HttpApi }
+        - { Name: Stage, Value: $default }
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 3
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub "${AWS::StackName}-dashboard"
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            { "type": "text", "x": 0, "y": 0, "width": 24, "height": 2,
+              "properties": { "markdown": "# CloudIDE - ${GroupName}\nEC2 backend, Lambda runners, API Gateway, DynamoDB and app metrics" } },
+            { "type": "metric", "x": 0, "y": 2, "width": 8, "height": 6,
+              "properties": { "title": "EC2 CPU %", "region": "${AWS::Region}", "stat": "Average", "period": 300,
+                "metrics": [["AWS/EC2", "CPUUtilization", "InstanceId", "${AppInstance}"]] } },
+            { "type": "metric", "x": 8, "y": 2, "width": 8, "height": 6,
+              "properties": { "title": "EC2 memory / disk % (agent)", "region": "${AWS::Region}", "stat": "Average", "period": 300,
+                "metrics": [["CloudIDE/EC2", "mem_used_percent", "InstanceId", "${AppInstance}"],
+                            ["CloudIDE/EC2", "disk_used_percent", "InstanceId", "${AppInstance}", "path", "/", "fstype", "xfs"]] } },
+            { "type": "metric", "x": 16, "y": 2, "width": 8, "height": 6,
+              "properties": { "title": "App activity (custom metrics)", "region": "${AWS::Region}", "stat": "Sum", "period": 300,
+                "metrics": [["CloudIDE", "ProjectsCreated"], ["CloudIDE", "FilesSaved"], ["CloudIDE", "ApiRequests"], ["CloudIDE", "AppErrors"]] } },
+            { "type": "metric", "x": 0, "y": 8, "width": 8, "height": 6,
+              "properties": { "title": "Lambda runner invocations / errors", "region": "${AWS::Region}", "stat": "Sum", "period": 300,
+                "metrics": [["AWS/Lambda", "Invocations", "FunctionName", "${RunPythonFunction}"],
+                            ["AWS/Lambda", "Invocations", "FunctionName", "${RunNodeFunction}"],
+                            ["AWS/Lambda", "Errors", "FunctionName", "${RunPythonFunction}"],
+                            ["AWS/Lambda", "Errors", "FunctionName", "${RunNodeFunction}"]] } },
+            { "type": "metric", "x": 8, "y": 8, "width": 8, "height": 6,
+              "properties": { "title": "Run API requests / 4xx / 5xx", "region": "${AWS::Region}", "stat": "Sum", "period": 300,
+                "metrics": [["AWS/ApiGateway", "Count", "ApiId", "${HttpApi}", "Stage", "$default"],
+                            ["AWS/ApiGateway", "4xx", "ApiId", "${HttpApi}", "Stage", "$default"],
+                            ["AWS/ApiGateway", "5xx", "ApiId", "${HttpApi}", "Stage", "$default"]] } },
+            { "type": "metric", "x": 16, "y": 8, "width": 8, "height": 6,
+              "properties": { "title": "DynamoDB consumed capacity", "region": "${AWS::Region}", "stat": "Sum", "period": 300,
+                "metrics": [["AWS/DynamoDB", "ConsumedReadCapacityUnits", "TableName", "${ProjectsTable}"],
+                            ["AWS/DynamoDB", "ConsumedWriteCapacityUnits", "TableName", "${ProjectsTable}"]] } },
+            { "type": "log", "x": 0, "y": 14, "width": 24, "height": 6,
+              "properties": { "title": "Latest backend log lines", "region": "${AWS::Region}",
+                "query": "SOURCE '${AppLogGroup}' | fields @timestamp, @message | sort @timestamp desc | limit 50" } }
+          ]
+        }
+
+Outputs:
+  AppUrl:
+    Description: LIVE APPLICATION URL (HTTPS via CloudFront)
+    Value: !Sub "https://${Distribution.DomainName}"
+  Ec2InstanceId:
+    Value: !Ref AppInstance
+  Ec2PublicDns:
+    Description: EC2 origin (port 80 only reachable from CloudFront)
+    Value: !GetAtt AppInstance.PublicDnsName
+  RunApiUrl:
+    Value: !GetAtt HttpApi.ApiEndpoint
+  UserPoolId:
+    Value: !Ref UserPool
+  UserPoolClientId:
+    Value: !Ref UserPoolClient
+  ProjectsTableName:
+    Value: !Ref ProjectsTable
+  FilesBucketName:
+    Value: !Ref FilesBucket
+  AlertsTopicArn:
+    Value: !Ref AlertsTopic
+  VpcId:
+    Value: !Ref Vpc
+  SecurityGroupId:
+    Value: !Ref AppSecurityGroup
+  DistributionId:
+    Value: !Ref Distribution
+  DashboardUrl:
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${AWS::StackName}-dashboard"
+  AdminRoleSwitchUrl:
+    Condition: MakeTeamRoles
+    Description: Open while signed in to switch into the Admin role
+    Value: !Sub "https://signin.aws.amazon.com/switchrole?account=${AWS::AccountId}&roleName=${AWS::StackName}-AdminRole&displayName=CloudIDE-Admin"
+  DeveloperRoleSwitchUrl:
+    Condition: MakeTeamRoles
+    Value: !Sub "https://signin.aws.amazon.com/switchrole?account=${AWS::AccountId}&roleName=${AWS::StackName}-DeveloperRole&displayName=CloudIDE-Developer"
+  AuditorRoleSwitchUrl:
+    Condition: MakeTeamRoles
+    Value: !Sub "https://signin.aws.amazon.com/switchrole?account=${AWS::AccountId}&roleName=${AWS::StackName}-AuditorRole&displayName=CloudIDE-Auditor"

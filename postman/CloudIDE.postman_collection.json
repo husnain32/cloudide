@@ -1,0 +1,105 @@
+{
+  "info": {
+    "name": "CloudIDE - CSC-490 Assignment 3",
+    "description": "Tests the deployed CloudIDE APIs. Fill the collection variables (appUrl, runApiUrl, region, clientId, email, password) from the deploy.sh output, then run the requests top to bottom. Request 1 stores the Cognito ID token, request 3 stores the projectId.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "appUrl", "value": "https://dxxxxxxxxxxxx.cloudfront.net" },
+    { "key": "runApiUrl", "value": "https://xxxxxxxxxx.execute-api.ap-south-1.amazonaws.com" },
+    { "key": "region", "value": "ap-south-1" },
+    { "key": "clientId", "value": "<UserPoolClientId>" },
+    { "key": "email", "value": "you@example.com" },
+    { "key": "password", "value": "<your app password>" },
+    { "key": "idToken", "value": "" },
+    { "key": "projectId", "value": "" }
+  ],
+  "item": [
+    {
+      "name": "1. Cognito - sign in (stores idToken)",
+      "event": [{ "listen": "test", "script": { "exec": [
+        "pm.test('signed in', () => pm.response.to.have.status(200));",
+        "pm.collectionVariables.set('idToken', pm.response.json().AuthenticationResult.IdToken);"
+      ] } }],
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Content-Type", "value": "application/x-amz-json-1.1" },
+          { "key": "X-Amz-Target", "value": "AWSCognitoIdentityProviderService.InitiateAuth" }
+        ],
+        "body": { "mode": "raw", "raw": "{\n  \"AuthFlow\": \"USER_PASSWORD_AUTH\",\n  \"ClientId\": \"{{clientId}}\",\n  \"AuthParameters\": { \"USERNAME\": \"{{email}}\", \"PASSWORD\": \"{{password}}\" }\n}" },
+        "url": "https://cognito-idp.{{region}}.amazonaws.com/"
+      }
+    },
+    {
+      "name": "2. Health (EC2 via CloudFront, public)",
+      "request": { "method": "GET", "url": "{{appUrl}}/api/health" }
+    },
+    {
+      "name": "3. CREATE project (DynamoDB PutItem)",
+      "event": [{ "listen": "test", "script": { "exec": [
+        "pm.test('created', () => pm.response.to.have.status(201));",
+        "pm.collectionVariables.set('projectId', pm.response.json().projectId);"
+      ] } }],
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "X-Id-Token", "value": "{{idToken}}" }, { "key": "Content-Type", "value": "application/json" }],
+        "body": { "mode": "raw", "raw": "{ \"name\": \"Postman project\", \"language\": \"python\", \"description\": \"created from Postman\" }" },
+        "url": "{{appUrl}}/api/projects"
+      }
+    },
+    {
+      "name": "4. READ all projects (DynamoDB Query)",
+      "request": { "method": "GET", "header": [{ "key": "X-Id-Token", "value": "{{idToken}}" }], "url": "{{appUrl}}/api/projects" }
+    },
+    {
+      "name": "5. READ one project (DynamoDB GetItem)",
+      "request": { "method": "GET", "header": [{ "key": "X-Id-Token", "value": "{{idToken}}" }], "url": "{{appUrl}}/api/projects/{{projectId}}" }
+    },
+    {
+      "name": "6. UPDATE project (DynamoDB UpdateItem)",
+      "request": {
+        "method": "PUT",
+        "header": [{ "key": "X-Id-Token", "value": "{{idToken}}" }, { "key": "Content-Type", "value": "application/json" }],
+        "body": { "mode": "raw", "raw": "{ \"name\": \"Postman project (updated)\", \"status\": \"archived\" }" },
+        "url": "{{appUrl}}/api/projects/{{projectId}}"
+      }
+    },
+    {
+      "name": "7. UPLOAD file (S3 PutObject)",
+      "request": {
+        "method": "PUT",
+        "header": [{ "key": "X-Id-Token", "value": "{{idToken}}" }, { "key": "Content-Type", "value": "text/plain" }],
+        "body": { "mode": "raw", "raw": "print('Hello from Postman')" },
+        "url": "{{appUrl}}/api/projects/{{projectId}}/files/postman.py"
+      }
+    },
+    {
+      "name": "8. DOWNLOAD file (S3 GetObject)",
+      "request": { "method": "GET", "header": [{ "key": "X-Id-Token", "value": "{{idToken}}" }], "url": "{{appUrl}}/api/projects/{{projectId}}/files/postman.py?download=1" }
+    },
+    {
+      "name": "9. RUN Python (API Gateway -> Lambda)",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Authorization", "value": "Bearer {{idToken}}" }, { "key": "Content-Type", "value": "application/json" }],
+        "body": { "mode": "raw", "raw": "{ \"code\": \"name = input()\\nprint('Hello', name, sum(range(10)))\", \"stdin\": \"Postman\" }" },
+        "url": "{{runApiUrl}}/run/python"
+      }
+    },
+    {
+      "name": "10. RUN without token -> 401 (JWT authorizer)",
+      "event": [{ "listen": "test", "script": { "exec": ["pm.test('blocked', () => pm.response.to.have.status(401));"] } }],
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "body": { "mode": "raw", "raw": "{ \"code\": \"print(1)\" }" },
+        "url": "{{runApiUrl}}/run/python"
+      }
+    },
+    {
+      "name": "11. DELETE project (DynamoDB DeleteItem + S3 + SNS)",
+      "request": { "method": "DELETE", "header": [{ "key": "X-Id-Token", "value": "{{idToken}}" }], "url": "{{appUrl}}/api/projects/{{projectId}}" }
+    }
+  ]
+}
