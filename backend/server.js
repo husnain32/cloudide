@@ -89,9 +89,17 @@ async function loadInstanceIdentity() {
 
 // ---------- helpers ----------
 const LANGS = { python: { ext: "py" }, javascript: { ext: "js" } };
+// New projects start from scratch: one file holding only a comment. "hello" is an optional
+// example the user can pick in the New project dialog. Neither reads input.
 const STARTER = {
-  python: '# CloudIDE - Python runs on AWS Lambda\nname = input() or "cloud"\nprint(f"Hello, {name}! 2 + 2 =", 2 + 2)\n',
-  javascript: '// CloudIDE - JavaScript runs on AWS Lambda (Node.js)\nconst data = require("fs").readFileSync(0, "utf8").trim() || "cloud";\nconsole.log(`Hello, ${data}! 2 + 2 =`, 2 + 2);\n',
+  blank: {
+    python: "# main.py - write your Python code here, then press Run (Ctrl+Enter).\n\n",
+    javascript: "// main.js - write your JavaScript code here, then press Run (Ctrl+Enter).\n\n",
+  },
+  hello: {
+    python: '# main.py\nname = "World"\nprint(f"Hello, {name}!")\nprint("2 + 2 =", 2 + 2)\n',
+    javascript: '// main.js\nconst name = "World";\nconsole.log(`Hello, ${name}!`);\nconsole.log("2 + 2 =", 2 + 2);\n',
+  },
 };
 const FILE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 const MIME = {
@@ -134,7 +142,10 @@ app.use((req, res, next) => {
 const PUBLIC = path.join(__dirname, "public");
 const BUILD = `${version}-${Date.now().toString(36)}`;
 const indexHtml = fs.readFileSync(path.join(PUBLIC, "index.html"), "utf8").replaceAll("__BUILD__", BUILD);
-app.use("/static", express.static(path.join(PUBLIC, "static"), { maxAge: "1d" }));
+// app.js / styles.css are requested as /static/v/<BUILD>/..., so every deploy gets a new URL and
+// CloudFront (whose cache key ignores query strings) can never serve an old version.
+app.use("/static/v/:build", express.static(path.join(PUBLIC, "static"), { maxAge: "365d", immutable: true, index: false }));
+app.use("/static", express.static(path.join(PUBLIC, "static"), { maxAge: "1d", index: false }));
 app.get("/", (req, res) => res.type("html").set("Cache-Control", "no-store").send(indexHtml));
 
 // ---- public endpoints ----
@@ -190,7 +201,8 @@ app.post("/api/projects", express.json({ limit: "64kb" }), ah(async (req, res) =
   };
   await store.createProject(item);
   const starter = `main.${LANGS[language].ext}`;
-  await store.putFile(fileKey(item.ownerId, item.projectId, starter), Buffer.from(STARTER[language]), MIME[LANGS[language].ext]);
+  const template = req.body?.starter === "hello" ? "hello" : "blank";
+  await store.putFile(fileKey(item.ownerId, item.projectId, starter), Buffer.from(STARTER[template][language]), MIME[LANGS[language].ext]);
   bump("ProjectsCreated");
   log("INFO", "project_created", { projectId: item.projectId, user: req.user.email });
   store.notify(`CloudIDE: project created - ${name}`,
