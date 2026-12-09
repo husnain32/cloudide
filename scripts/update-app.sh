@@ -23,7 +23,13 @@ for i in $(seq 1 40); do
     --query Status --output text 2>/dev/null || echo Pending)"
   case "$STATUS" in
     Success) ok "Redeployed"; aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" \
-               --query StandardOutputContent --output text | tail -n 3; exit 0 ;;
+               --query StandardOutputContent --output text | tail -n 3
+             DIST_ID="$(stack_output DistributionId)"
+             if [[ -n "$DIST_ID" && "$DIST_ID" != "None" ]]; then
+               aws cloudfront create-invalidation --distribution-id "$DIST_ID" --paths "/*" \
+                 --query Invalidation.Id --output text >/dev/null && ok "CloudFront cache cleared (new code is live in about a minute)"
+             fi
+             exit 0 ;;
     Failed|Cancelled|TimedOut) aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" \
                --query '[StandardOutputContent,StandardErrorContent]' --output text | tail -n 30
              die "Redeploy $STATUS" ;;
