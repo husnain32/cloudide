@@ -57,8 +57,26 @@ stack_exists() {
   aws cloudformation describe-stacks --stack-name "$STACK" >/dev/null 2>&1
 }
 
+MONACO_VERSION="0.52.2"
+# The code editor (Monaco) is served by our own EC2/CloudFront instead of a third-party CDN,
+# so it always loads, and loads once. Fetched from npm the first time a bundle is built.
+ensure_monaco() {
+  local dest="$ROOT_DIR/backend/public/static/vendor/monaco"
+  [[ -f "$dest/vs/loader.js" && -f "$dest/.version-$MONACO_VERSION" ]] && return 0
+  info "Downloading Monaco editor $MONACO_VERSION from npm..."
+  local tmp; tmp="$(mktemp -d)"
+  (cd "$tmp" && npm pack "monaco-editor@$MONACO_VERSION" --silent >/dev/null && tar -xzf "monaco-editor-$MONACO_VERSION.tgz") \
+    || die "Could not download monaco-editor from npm"
+  rm -rf "$dest" && mkdir -p "$dest"
+  cp -r "$tmp/package/min/vs" "$dest/"
+  rm -f "$dest"/vs/nls.messages.*.js
+  touch "$dest/.version-$MONACO_VERSION"
+  rm -rf "$tmp"
+}
+
 build_app_bundle() {
   local out="$1"
   rm -f "$out"
+  ensure_monaco
   (cd "$ROOT_DIR/backend" && zip -qr "$out" server.js package.json package-lock.json lib public)
 }

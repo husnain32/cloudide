@@ -38,7 +38,7 @@ if CREDS="$(aws sts assume-role --role-arn "arn:aws:iam::$ACCOUNT_ID:role/$STACK
     aws dynamodb describe-table --table-name "$TABLE_FOR_TEST" --query 'Table.TableStatus' --output text && echo "READ allowed"
   echo "\$ (as AuditorRole) aws dynamodb put-item ..."
   AWS_ACCESS_KEY_ID="$AK" AWS_SECRET_ACCESS_KEY="$SK" AWS_SESSION_TOKEN="$ST" \
-    aws dynamodb put-item --table-name "$TABLE_FOR_TEST" --item '{"ownerId":{"S":"test"},"projectId":{"S":"test"}}' 2>&1 | tail -n 1
+    aws dynamodb put-item --table-name "$TABLE_FOR_TEST" --item '{"ownerId":{"S":"test"},"projectId":{"S":"test"}}' 2>&1 | tail -n 1 || true
   echo "(AccessDenied above = least privilege works)"
 else
   echo "(could not assume AuditorRole from this session - show the role policies in the IAM console instead)"

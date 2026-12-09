@@ -1,0 +1,18 @@
+# secrets / local settings - NEVER commit
+config.env
+*.pem
+.env
+.aws/
+*credentials*
+
+# generated
+node_modules/
+evidence/
+*.zip
+packaged*.yaml
+.DS_Store
+__pycache__/
+*.pyc
+
+# Monaco editor is downloaded by scripts/common.sh (build_app_bundle)
+backend/public/static/vendor/

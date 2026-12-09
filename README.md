@@ -70,7 +70,7 @@ lambda/run-python/           Python runner (API Gateway → Lambda)
 lambda/run-node/             JavaScript runner (API Gateway → Lambda)
 lambda/presignup/            Cognito pre-sign-up trigger
 scripts/deploy.sh            One-command deploy / update (CloudShell)
-scripts/update-app.sh        Push new app code to EC2 through SSM (no SSH)
+scripts/update-app.sh        Push new app code to EC2 through SSM (no SSH), then clear the CloudFront cache
 scripts/evidence.sh          CLI "verify" output for every service → evidence/*.txt
 scripts/crud-demo.sh         CRUD through the live API + matching DynamoDB records
 scripts/lifecycle-demo.sh    Create → update → verify → delete demo (alarm + S3 object)
@@ -151,6 +151,8 @@ DEMO_EMAIL=you@gmail.com DEMO_PASSWORD='YourAppPass1' ./scripts/crud-demo.sh
 ## 6. Everyday commands
 ```bash
 ./scripts/update-app.sh     # after changing backend/ or frontend code (no SSH needed)
+# The code editor (Monaco) is downloaded from npm into backend/public/static/vendor/ the first
+# time a bundle is built, so the site never depends on a third-party CDN at run time.
 ./scripts/deploy.sh         # after changing infra/template.yaml or lambda/ code
 ./scripts/evidence.sh       # collect verification output
 ```

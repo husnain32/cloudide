@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>CloudIDE — code in the cloud</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23ff9900'/%3E%3Ctext x='16' y='22' font-size='15' font-family='monospace' text-anchor='middle' fill='%23111'%3E%7B%7D%3C/text%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="/static/styles.css?v=__BUILD__" />
+  <link rel="stylesheet" href="/static/v/__BUILD__/styles.css" />
 </head>
 <body>
   <header class="topbar">
@@ -24,19 +24,20 @@
   <main id="authView" class="auth hidden">
     <section class="auth-card">
       <h1>Code anywhere.<br /><span>Run it on AWS.</span></h1>
-      <p class="sub">Sign in with your CloudIDE account. Accounts are stored in Amazon Cognito.</p>
+      <p class="sub">Write, save and run Python or JavaScript in your browser. Nothing to install.</p>
       <div class="tabs">
-        <button class="tab active" data-tab="signin">Sign in</button>
-        <button class="tab" data-tab="signup">Create account</button>
+        <button class="tab active" data-tab="signin" type="button">Sign in</button>
+        <button class="tab" data-tab="signup" type="button">Create account</button>
       </div>
       <form id="authForm" autocomplete="on">
-        <label class="signup-only hidden">Full name<input id="authName" type="text" maxlength="60" /></label>
+        <label class="signup-only hidden">Full name<input id="authName" type="text" maxlength="60" autocomplete="name" /></label>
         <label>Email<input id="authEmail" type="email" required autocomplete="username" /></label>
         <label>Password<input id="authPassword" type="password" required minlength="8" autocomplete="current-password" />
           <small class="signup-only hidden">At least 8 characters, with a lowercase letter and a number.</small></label>
         <button type="submit" class="primary" id="authSubmit">Sign in</button>
-        <p id="authError" class="error"></p>
+        <p id="authError" class="error" role="alert"></p>
       </form>
+      <p class="fine">Accounts are stored in Amazon Cognito.</p>
     </section>
   </main>
 
@@ -44,77 +45,90 @@
   <main id="appView" class="ide hidden">
     <aside class="sidebar">
       <div class="side-head">
-        <h2>Projects</h2>
-        <button class="small primary" id="newProjectBtn">+ New</button>
+        <h2>My projects</h2>
+        <button class="small primary" id="newProjectBtn" title="Create a new project">+ New project</button>
       </div>
       <ul id="projectList" class="list"></ul>
 
       <div id="projectPanel" class="hidden">
         <div class="side-head">
           <h2 id="projectTitle">Project</h2>
-          <button class="small ghost" id="editProjectBtn" title="Update project (DynamoDB UpdateItem)">Edit</button>
+          <button class="small ghost" id="editProjectBtn" title="Rename, change language or archive">Edit</button>
         </div>
         <p id="projectMeta" class="meta"></p>
         <div class="side-head">
-          <h3>Files <span class="muted">· Amazon S3</span></h3>
+          <h3>Files</h3>
           <div class="row">
-            <button class="small ghost" id="newFileBtn">+ File</button>
-            <label class="small ghost upload" title="Upload any file to S3">⬆ Upload<input type="file" id="uploadInput" hidden /></label>
+            <button class="small ghost" id="newFileBtn" title="Create an empty file">+ New file</button>
+            <label class="small ghost upload" title="Upload a file from your computer (or drag it onto the editor)">⬆ Upload<input type="file" id="uploadInput" hidden /></label>
           </div>
         </div>
         <ul id="fileList" class="list files"></ul>
+        <p class="hint">Tip: drag a .py or .js file onto the editor to upload and open it.</p>
         <button class="small danger wide" id="deleteProjectBtn">Delete project</button>
       </div>
     </aside>
 
-    <section class="workspace">
+    <section class="workspace" id="workspace">
       <div class="toolbar">
         <span id="currentFile" class="filename">No file open</span>
-        <span id="dirtyDot" class="dirty hidden" title="Unsaved changes">●</span>
+        <span id="saveState" class="savestate"></span>
         <div class="spacer"></div>
-        <button class="ghost" id="stdinBtn" title="Program input (stdin)">stdin</button>
-        <button id="saveBtn" disabled title="Ctrl+S — upload to S3">Save</button>
-        <button class="run" id="runBtn" disabled title="Ctrl+Enter — API Gateway → Lambda">▶ Run</button>
+        <button id="saveBtn" disabled title="Save to the cloud (Ctrl+S)">Save</button>
+        <button class="run" id="runBtn" disabled title="Run the code in the editor (Ctrl+Enter)">▶ Run</button>
       </div>
       <div id="editorHost" class="editor">
-        <div class="empty" id="emptyState">
+        <div class="overlay" id="editorLoading"><div class="empty-inner"><div class="spinner"></div><p>Loading the code editor…</p></div></div>
+        <div class="overlay hidden" id="emptyState">
           <div class="empty-inner">
             <div class="big">{ }</div>
-            <p>Create or open a project to start coding.</p>
-            <p class="muted">Python and JavaScript run in AWS Lambda.</p>
+            <p id="emptyText">Create a project to start coding.</p>
+            <button class="primary" id="emptyNewBtn">+ New project</button>
+            <p class="muted small-print">Python and JavaScript run in AWS Lambda.</p>
           </div>
         </div>
+        <div class="overlay drop hidden" id="dropZone"><div class="empty-inner"><div class="big">⬆</div><p>Drop the file to upload and open it</p></div></div>
       </div>
-      <textarea id="stdinBox" class="stdin hidden" placeholder="Input given to your program (stdin)…"></textarea>
       <div class="bottom">
-        <div class="tabs small-tabs">
-          <button class="tab active" data-panel="output">Output</button>
-          <button class="tab" data-panel="activity">Cloud activity <span id="activityCount" class="count">0</span></button>
+        <div class="out-col">
+          <div class="tabs small-tabs">
+            <button class="tab active" data-panel="output" type="button">Output</button>
+            <button class="tab" data-panel="activity" type="button">Cloud activity <span id="activityCount" class="count">0</span></button>
+            <div class="spacer"></div>
+            <button class="small ghost" id="clearOutBtn" type="button" title="Clear the output">Clear</button>
+          </div>
+          <pre id="outputPanel" class="panel"><span class="info">Press ▶ Run to run the code in the editor. Its output appears here.</span></pre>
+          <div id="activityPanel" class="panel hidden"><table><tbody id="activityRows"></tbody></table></div>
         </div>
-        <pre id="outputPanel" class="panel">Run a .py or .js file to see its output here.</pre>
-        <div id="activityPanel" class="panel hidden"><table><tbody id="activityRows"></tbody></table></div>
+        <div class="in-col">
+          <label for="stdinBox" class="in-head">Input <span class="muted">(for input() / stdin)</span></label>
+          <textarea id="stdinBox" class="stdin" spellcheck="false" placeholder="If your program uses input(), type the values here before pressing Run, one per line."></textarea>
+        </div>
       </div>
     </section>
   </main>
 
   <footer class="statusbar">
-    <span id="statusMsg">Loading…</span>
+    <span id="statusMsg" role="status">Loading…</span>
     <div class="spacer"></div>
+    <span class="muted keys">Ctrl+S save · Ctrl+Enter run</span>
     <span id="servedBy" class="muted"></span>
   </footer>
 
   <!-- generic modal -->
-  <div id="modal" class="modal hidden" role="dialog" aria-modal="true">
+  <div id="modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
     <form class="modal-card" id="modalForm">
       <h3 id="modalTitle"></h3>
       <div id="modalBody"></div>
       <div class="modal-actions">
+        <button type="button" class="ghost hidden" id="modalAlt"></button>
+        <div class="spacer"></div>
         <button type="button" class="ghost" id="modalCancel">Cancel</button>
         <button type="submit" class="primary" id="modalOk">OK</button>
       </div>
     </form>
   </div>
 
-  <script src="/static/app.js?v=__BUILD__"></script>
+  <script src="/static/v/__BUILD__/app.js"></script>
 </body>
 </html>
