@@ -23,7 +23,7 @@
 
   <!-- AWS cloud boundary -->
   <rect x="215" y="75" width="1045" height="700" rx="10" fill="#fafbfc" stroke="#232f3e" stroke-width="1.5" stroke-dasharray="8 5"/>
-  <text x="230" y="96" class="l">AWS Cloud · one Region (e.g. ap-south-1)  —  all resources tagged Project=CloudIDE, Group=&lt;group name&gt;</text>
+  <text x="230" y="96" class="l">AWS Cloud · project "Try Catch Finally" · Region ap-southeast-2 (Sydney) · all resources tagged Project=CloudIDE</text>
 
   <!-- Users -->
   <rect x="25" y="320" width="150" height="100" rx="10" fill="#f2f3f3" stroke="#232f3e" stroke-width="2"/>
@@ -44,8 +44,8 @@
 
   <rect x="755" y="115" width="230" height="72" class="box" stroke="#DD344C"/>
   <text x="870" y="143" text-anchor="middle" class="t">AWS IAM</text>
-  <text x="870" y="162" text-anchor="middle" class="s">EC2 + Lambda roles (least privilege)</text>
-  <text x="870" y="177" text-anchor="middle" class="s">Admins · Developers · Auditors · MFA</text>
+  <text x="870" y="162" text-anchor="middle" class="s">EC2 + 2 Lambda roles (least privilege)</text>
+  <text x="870" y="177" text-anchor="middle" class="s">team roles: Admin · Developer · Auditor</text>
 
   <rect x="1030" y="115" width="210" height="72" class="box" stroke="#7AA116"/>
   <text x="1135" y="143" text-anchor="middle" class="t">AWS Budgets</text>
